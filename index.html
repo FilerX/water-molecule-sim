@@ -1,0 +1,404 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>H₂O Molecular Simulation</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    background: #060e1a;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    min-height: 100vh;
+    font-family: 'Courier New', monospace;
+    color: #7ec8e3;
+  }
+  h1 {
+    font-size: 20px;
+    color: #b0e0ff;
+    margin-bottom: 14px;
+    letter-spacing: 2px;
+  }
+  canvas {
+    border: 1px solid #1a3d6b;
+    border-radius: 8px;
+    box-shadow: 0 0 40px rgba(0, 100, 200, 0.25);
+    cursor: crosshair;
+  }
+  .controls {
+    margin-top: 14px;
+    display: flex;
+    gap: 18px;
+    align-items: center;
+    flex-wrap: wrap;
+    justify-content: center;
+  }
+  .ctrl {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 12px;
+    white-space: nowrap;
+  }
+  input[type=range] { width: 100px; accent-color: #3a9ecf; }
+  button {
+    padding: 4px 12px;
+    background: #0d2d4d;
+    color: #7ec8e3;
+    border: 1px solid #1e5080;
+    border-radius: 4px;
+    cursor: pointer;
+    font-size: 12px;
+    font-family: monospace;
+    transition: background 0.15s;
+  }
+  button:hover { background: #1a4a70; }
+  .legend {
+    margin-top: 8px;
+    font-size: 11px;
+    color: #3d7a9a;
+    display: flex;
+    gap: 18px;
+    flex-wrap: wrap;
+    justify-content: center;
+  }
+  .legend span { display: flex; align-items: center; gap: 5px; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; flex-shrink: 0; }
+  .tip { margin-top: 6px; font-size: 10px; color: #2a5a70; }
+</style>
+</head>
+<body>
+<h1>H₂O Molecular Simulation</h1>
+<canvas id="canvas" width="780" height="520"></canvas>
+
+<div class="controls">
+  <div class="ctrl">
+    🌡 Temperature:
+    <input type="range" id="temp" min="1" max="150" value="25">
+    <span id="tempLbl">298 K (25°C)</span>
+  </div>
+  <div class="ctrl">
+    💧 Molecules:
+    <input type="range" id="count" min="5" max="80" value="30">
+    <span id="countLbl">30</span>
+  </div>
+  <button id="hbBtn">H-Bonds: ON</button>
+  <button id="chBtn">Charges: ON</button>
+</div>
+
+<div class="legend">
+  <span><span class="dot" style="background:radial-gradient(circle at 35% 35%, #ff6666, #990000)"></span>Oxygen (O, δ−)</span>
+  <span><span class="dot" style="background:radial-gradient(circle at 35% 35%, #ffffff, #99ccee)"></span>Hydrogen (H, δ+)</span>
+  <span style="color:#00cccc;">━ ━ ━  Hydrogen Bond</span>
+  <span style="color:#5599bb;">—— Covalent Bond</span>
+</div>
+<div class="tip">Click canvas to repel nearby molecules · Adjust temperature to see phase behavior</div>
+
+<script>
+const canvas = document.getElementById('canvas');
+const ctx    = canvas.getContext('2d');
+const W = canvas.width, H = canvas.height;
+
+// H₂O geometry constants
+const BOND     = 20;                        // O-H bond length (px)
+const HALF_A   = 52.25 * Math.PI / 180;    // half of 104.5°
+const O_R      = 7.5;
+const H_R      = 4;
+const HBOND_R  = 40;                        // max H···O distance for H-bond display
+const REPEL_D  = 46;                        // min centre-to-centre distance
+
+let showHB     = true;
+let showCharge = true;
+let tempC      = 25;
+let targetSpd  = c2spd(tempC);
+let molecules  = [];
+
+function c2spd(c) { return 0.45 + c * 0.033; }
+function toK(c)   { return c + 273; }
+
+// ── Molecule factory ──────────────────────────────────────────────────────────
+function mkMol(x, y) {
+  const spd = targetSpd * (0.6 + Math.random() * 0.8);
+  const a   = Math.random() * Math.PI * 2;
+  return {
+    x, y,
+    vx: Math.cos(a) * spd,
+    vy: Math.sin(a) * spd,
+    rot: Math.random() * Math.PI * 2,
+    omega: (Math.random() - 0.5) * 0.04,
+  };
+}
+
+function atoms(m) {
+  return {
+    o:  { x: m.x, y: m.y },
+    h1: { x: m.x + BOND * Math.cos(m.rot + HALF_A), y: m.y + BOND * Math.sin(m.rot + HALF_A) },
+    h2: { x: m.x + BOND * Math.cos(m.rot - HALF_A), y: m.y + BOND * Math.sin(m.rot - HALF_A) },
+  };
+}
+
+// ── Initialisation ────────────────────────────────────────────────────────────
+function init(n) {
+  molecules = [];
+  for (let i = 0; i < n; i++) {
+    let x, y, ok, tries = 0;
+    do {
+      x = 55 + Math.random() * (W - 110);
+      y = 55 + Math.random() * (H - 110);
+      ok = molecules.every(m => Math.hypot(m.x - x, m.y - y) > 50);
+    } while (!ok && ++tries < 200);
+    molecules.push(mkMol(x, y));
+  }
+}
+
+// ── Physics update ────────────────────────────────────────────────────────────
+function update() {
+  const n = molecules.length;
+
+  for (let i = 0; i < n; i++) {
+    const m = molecules[i];
+    m.x += m.vx;
+    m.y += m.vy;
+    m.rot += m.omega;
+
+    // Wall bounce
+    if (m.x < 32)   { m.x = 32;   m.vx =  Math.abs(m.vx); }
+    if (m.x > W-32) { m.x = W-32; m.vx = -Math.abs(m.vx); }
+    if (m.y < 32)   { m.y = 32;   m.vy =  Math.abs(m.vy); }
+    if (m.y > H-32) { m.y = H-32; m.vy = -Math.abs(m.vy); }
+
+    // Pairwise interactions
+    for (let j = i + 1; j < n; j++) {
+      const o = molecules[j];
+      const dx = m.x - o.x, dy = m.y - o.y;
+      const d  = Math.hypot(dx, dy);
+
+      // Soft-core repulsion (O–O)
+      if (d < REPEL_D && d > 1) {
+        const f  = ((REPEL_D - d) / REPEL_D) * 0.55;
+        const nx = dx/d, ny = dy/d;
+        m.vx += nx*f; m.vy += ny*f;
+        o.vx -= nx*f; o.vy -= ny*f;
+        m.omega += (Math.random()-0.5)*0.012;
+        o.omega += (Math.random()-0.5)*0.012;
+      }
+
+      // Hydrogen-bond attraction: H(m) → O(j)
+      if (showHB) {
+        const am = atoms(m), ao = atoms(o);
+        [am.h1, am.h2].forEach(h => {
+          const hx = h.x - ao.o.x, hy = h.y - ao.o.y;
+          const hd = Math.hypot(hx, hy);
+          if (hd < HBOND_R && hd > O_R + H_R + 1) {
+            const f = 0.009 * (1 - hd/HBOND_R);
+            m.vx -= (hx/hd)*f; m.vy -= (hy/hd)*f;
+          }
+        });
+        [ao.h1, ao.h2].forEach(h => {
+          const hx = h.x - am.o.x, hy = h.y - am.o.y;
+          const hd = Math.hypot(hx, hy);
+          if (hd < HBOND_R && hd > O_R + H_R + 1) {
+            const f = 0.009 * (1 - hd/HBOND_R);
+            o.vx -= (hx/hd)*f; o.vy -= (hy/hd)*f;
+          }
+        });
+      }
+    }
+
+    // Velocity-rescaling thermostat
+    const spd = Math.hypot(m.vx, m.vy);
+    if (spd > 0) {
+      const scale = 1 + (targetSpd - spd) * 0.006;
+      m.vx *= scale; m.vy *= scale;
+    } else {
+      const a = Math.random() * Math.PI*2;
+      m.vx = Math.cos(a)*targetSpd; m.vy = Math.sin(a)*targetSpd;
+    }
+
+    // Rotational damping
+    m.omega *= 0.994;
+    const maxOm = 0.055 + tempC * 0.0004;
+    if (Math.abs(m.omega) > maxOm) m.omega *= 0.88;
+    if (Math.abs(m.omega) < 0.001)
+      m.omega += (Math.random()-0.5) * 0.015 * (0.1 + tempC/100);
+  }
+}
+
+// ── Rendering ─────────────────────────────────────────────────────────────────
+function drawHBonds() {
+  ctx.save();
+  ctx.setLineDash([5, 5]);
+  ctx.lineWidth = 1.3;
+  for (let i = 0; i < molecules.length; i++) {
+    const ai = atoms(molecules[i]);
+    for (let j = 0; j < molecules.length; j++) {
+      if (i === j) continue;
+      const ao = atoms(molecules[j]);
+      [ai.h1, ai.h2].forEach(h => {
+        const dx = h.x - ao.o.x, dy = h.y - ao.o.y;
+        const d  = Math.hypot(dx, dy);
+        if (d < HBOND_R && d > H_R + O_R) {
+          const alpha = Math.pow(1 - d/HBOND_R, 1.4) * 0.9;
+          ctx.strokeStyle = `rgba(0,215,225,${alpha})`;
+          ctx.beginPath();
+          ctx.moveTo(h.x, h.y);
+          ctx.lineTo(ao.o.x, ao.o.y);
+          ctx.stroke();
+        }
+      });
+    }
+  }
+  ctx.restore();
+}
+
+function drawMolecule(m) {
+  const { o, h1, h2 } = atoms(m);
+
+  // Covalent O-H bonds
+  ctx.setLineDash([]);
+  ctx.strokeStyle = 'rgba(110,175,225,0.75)';
+  ctx.lineWidth = 2.5;
+  [h1, h2].forEach(h => {
+    ctx.beginPath(); ctx.moveTo(o.x, o.y); ctx.lineTo(h.x, h.y); ctx.stroke();
+  });
+
+  // Oxygen
+  const og = ctx.createRadialGradient(o.x-2.5, o.y-2.5, 1, o.x, o.y, O_R);
+  og.addColorStop(0, '#ff7070');
+  og.addColorStop(1, '#8b0000');
+  ctx.beginPath(); ctx.arc(o.x, o.y, O_R, 0, Math.PI*2);
+  ctx.fillStyle = og; ctx.fill();
+
+  if (showCharge) {
+    ctx.fillStyle = 'rgba(255,200,200,0.95)';
+    ctx.font = '7px monospace';
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText('δ−', o.x, o.y);
+  }
+
+  // Hydrogens
+  [h1, h2].forEach(h => {
+    const hg = ctx.createRadialGradient(h.x-1, h.y-1, 0.5, h.x, h.y, H_R);
+    hg.addColorStop(0, '#ffffff');
+    hg.addColorStop(1, '#88bbdd');
+    ctx.beginPath(); ctx.arc(h.x, h.y, H_R, 0, Math.PI*2);
+    ctx.fillStyle = hg; ctx.fill();
+    ctx.strokeStyle = 'rgba(140,195,235,0.35)';
+    ctx.lineWidth = 0.5; ctx.stroke();
+
+    if (showCharge) {
+      ctx.fillStyle = 'rgba(210,235,255,0.95)';
+      ctx.font = '5.5px monospace';
+      ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText('δ+', h.x, h.y);
+    }
+  });
+}
+
+function phaseInfo() {
+  if (tempC <= 0)   return { name: 'Ice  (solid)',  col: '#88ccff' };
+  if (tempC < 100)  return { name: 'Water (liquid)', col: '#3399cc' };
+  return                 { name: 'Steam  (gas)',  col: '#ccf0ff' };
+}
+
+function draw() {
+  // Background
+  ctx.fillStyle = '#070f1f'; ctx.fillRect(0, 0, W, H);
+
+  // Grid
+  ctx.strokeStyle = 'rgba(18,48,85,0.45)';
+  ctx.lineWidth = 0.5; ctx.setLineDash([]);
+  for (let x = 0; x < W; x += 60) { ctx.beginPath(); ctx.moveTo(x,0); ctx.lineTo(x,H); ctx.stroke(); }
+  for (let y = 0; y < H; y += 60) { ctx.beginPath(); ctx.moveTo(0,y); ctx.lineTo(W,y); ctx.stroke(); }
+
+  // Border glow
+  const grad = ctx.createLinearGradient(0, 0, W, H);
+  grad.addColorStop(0, 'rgba(30,90,180,0.5)');
+  grad.addColorStop(1, 'rgba(0,50,120,0.3)');
+  ctx.strokeStyle = grad; ctx.lineWidth = 1.5;
+  ctx.strokeRect(1, 1, W-2, H-2);
+
+  if (showHB) drawHBonds();
+  molecules.forEach(drawMolecule);
+
+  // HUD
+  const ph = phaseInfo();
+  ctx.setLineDash([]);
+  ctx.font = '12px monospace'; ctx.textAlign = 'left'; ctx.textBaseline = 'top';
+  ctx.fillStyle = 'rgba(100,180,225,0.75)';
+  ctx.fillText(`T = ${toK(tempC)} K  (${tempC}°C)`, 12, 12);
+  ctx.fillText(`N = ${molecules.length} molecules`,  12, 28);
+  ctx.fillStyle = ph.col;
+  ctx.fillText(`Phase: ${ph.name}`, 12, 44);
+
+  // H-bond count
+  if (showHB) {
+    let hbonds = 0;
+    for (let i = 0; i < molecules.length; i++) {
+      const ai = atoms(molecules[i]);
+      for (let j = 0; j < molecules.length; j++) {
+        if (i === j) continue;
+        const ao = atoms(molecules[j]);
+        [ai.h1, ai.h2].forEach(h => {
+          const d = Math.hypot(h.x-ao.o.x, h.y-ao.o.y);
+          if (d < HBOND_R && d > H_R+O_R) hbonds++;
+        });
+      }
+    }
+    ctx.fillStyle = 'rgba(0,200,210,0.65)';
+    ctx.fillText(`H-bonds: ~${Math.round(hbonds/2)}`, 12, 60);
+  }
+}
+
+// ── Main loop ─────────────────────────────────────────────────────────────────
+function loop() { update(); draw(); requestAnimationFrame(loop); }
+init(30);
+loop();
+
+// ── Controls ──────────────────────────────────────────────────────────────────
+const tempSl = document.getElementById('temp');
+const tempLb = document.getElementById('tempLbl');
+tempSl.addEventListener('input', () => {
+  tempC = +tempSl.value;
+  targetSpd = c2spd(tempC);
+  tempLb.textContent = `${toK(tempC)} K (${tempC}°C)`;
+});
+
+const cntSl = document.getElementById('count');
+const cntLb = document.getElementById('countLbl');
+cntSl.addEventListener('input', () => {
+  cntLb.textContent = cntSl.value;
+  init(+cntSl.value);
+});
+
+document.getElementById('hbBtn').addEventListener('click', function() {
+  showHB = !showHB;
+  this.textContent = 'H-Bonds: ' + (showHB ? 'ON' : 'OFF');
+});
+document.getElementById('chBtn').addEventListener('click', function() {
+  showCharge = !showCharge;
+  this.textContent = 'Charges: ' + (showCharge ? 'ON' : 'OFF');
+});
+
+// Click to repel
+canvas.addEventListener('click', e => {
+  const r  = canvas.getBoundingClientRect();
+  const cx = (e.clientX - r.left) * (W / r.width);
+  const cy = (e.clientY - r.top)  * (H / r.height);
+  molecules.forEach(m => {
+    const d = Math.hypot(m.x-cx, m.y-cy);
+    if (d < 110) {
+      const f   = (110-d)/110 * 4;
+      const ang = Math.atan2(m.y-cy, m.x-cx);
+      m.vx += Math.cos(ang)*f;
+      m.vy += Math.sin(ang)*f;
+      m.omega += (Math.random()-0.5)*0.15;
+    }
+  });
+});
+</script>
+</body>
+</html>
